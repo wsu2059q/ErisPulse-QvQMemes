@@ -252,6 +252,11 @@ class Main(BaseModule, ServiceMixin):
             pass
         cfg = self._cfg()
         self.library = StickerLibrary(self.sdk, self._cfg, logger=self.logger)
+# 表情库一次性异步预热：之后同步读只碰内存（写入后台异步落库）
+        try:
+            await self.library.awarm()
+        except Exception as e:
+            self.logger.debug(f"library warmup failed: {e}")
         self.collector = Collector(self.sdk, self._cfg, self.library,
                                    logger=self.logger, spawner=self._spawn)
 

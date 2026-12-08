@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import threading
 import time
@@ -76,6 +77,10 @@ class StickerLibrary:
         self.logger = logger if logger is not None else NullLogger()
         self._lock = threading.Lock()
         self._memory: list[dict] | None = None  # storage 不可用时的内存兜底
+# 内存读缓存 + 写后台落库：同步公共 API 不变，事件循环不被同步存储阻塞
+        self._cache: list[dict] | None = None
+        self._dirty = False
+        self._persist_task = None
 
     # ==================== 配置读取 ====================
 
@@ -98,7 +103,23 @@ class StickerLibrary:
             st = None
         return st
 
+    async def awarm(self) -> None:
+        """启动预热：异步读入表情库；之后同步读只碰内存，写走后台异步落库。"""
+        st = self._storage()
+        if st is None:
+            self._cache = [dict(e) for e in (self._memory or [])]
+            return
+        try:
+            raw = await st.aget(LIB_KEY, [])
+        except Exception:
+            raw = []
+        if not isinstance(raw, list):
+            raw = []
+        self._cache = [dict(e) for e in raw if isinstance(e, dict)]
+
     def _read(self) -> list[dict]:
+        if self._cache is not None:
+            return [dict(e) for e in self._cache]
         st = self._storage()
         if st is None:
             return [dict(e) for e in (self._memory or [])]
@@ -108,18 +129,45 @@ class StickerLibrary:
             raw = []
         if not isinstance(raw, list):
             raw = []
-        return [dict(e) for e in raw if isinstance(e, dict)]
+        data = [dict(e) for e in raw if isinstance(e, dict)]
+        self._cache = [dict(e) for e in data]
+        return data
 
     def _write(self, items: list[dict]) -> None:
+        snapshot = [dict(e) for e in items]
+        self._cache = [dict(e) for e in snapshot]
         st = self._storage()
         if st is None:
-            self._memory = [dict(e) for e in items]
+            self._memory = snapshot
             return
+        if not hasattr(st, "aset"):
+            try:
+                st.set(LIB_KEY, snapshot)
+            except Exception as e:
+                self.logger.debug(f"library persist failed, falling back to memory: {e}")
+                self._memory = snapshot
+            return
+        self._dirty = True
         try:
-            st.set(LIB_KEY, items)
-        except Exception as e:
-            self.logger.debug(f"library persist failed, falling back to memory: {e}")
-            self._memory = [dict(e) for e in items]
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._persist_task is None or self._persist_task.done():
+            self._persist_task = loop.create_task(self._apersist_loop())
+
+    async def _apersist_loop(self) -> None:
+        """单 flusher：总有最新快照落库；写入期间的新变更合并到下一轮。"""
+        st = self._storage()
+        if st is None:
+            return
+        while self._dirty:
+            self._dirty = False
+            snapshot = [dict(e) for e in (self._cache or [])]
+            try:
+                await st.aset(LIB_KEY, snapshot)
+            except Exception as e:
+                self.logger.debug(f"library async persist failed: {e}")
+                self._memory = snapshot
 
     @staticmethod
     def _next_id(items: list[dict]) -> str:
