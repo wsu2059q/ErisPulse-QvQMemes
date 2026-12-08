@@ -302,3 +302,22 @@ async def test_qvq_media_declares_sticker_marker(tmp_path):
     main = make_main(tmp_path)
     data = await main.qvq_media()
     assert data["sticker"] == {"service": "send_sticker", "arg": "query", "mode": "send"}
+
+
+class TestSendStickerMediaMarker:
+    """QvQChat 媒体标记投递：结构化回执让核心能判定真实成败。"""
+
+    async def test_media_marker_success_returns_ok(self, tmp_path):
+        main = make_main(tmp_path)
+        main._library().add(url="https://x/cat.png", desc="猫大笑", tags="开心 猫")
+        result = await main.send_sticker("猫 开心", "onebot11", "12345", media_marker=True)
+        assert isinstance(result, dict)
+        assert result["ok"] is True
+        assert result["message"].startswith("已发送")
+
+    async def test_media_marker_empty_library_returns_not_ok(self, tmp_path):
+        main = make_main(tmp_path)
+        result = await main.send_sticker("猫", "onebot11", "12345", media_marker=True)
+        assert isinstance(result, dict)
+        assert result["ok"] is False
+        assert "库为空" in result["message"]

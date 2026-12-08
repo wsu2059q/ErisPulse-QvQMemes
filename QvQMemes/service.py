@@ -36,36 +36,44 @@ class ServiceMixin:
     # ==================== send_sticker（AI 语义选图工具） ====================
 
     async def send_sticker(self, query: str = "", platform: str = "",
-                           target_id: str = "", target_type: str = "group", **_) -> str:
+                           target_id: str = "", target_type: str = "group",
+                           media_marker: bool = False, **_) -> "str | dict":
         """根据语义描述从表情包库挑选最优一张并发送。
 
         search 最优 → ``adapter.Send.To(...).<send_method>(ref)`` → mark_used →
         「已发送：<desc>」；无匹配返回可用标签提示模型换词；任何失败返回错误文本。
+
+        ``media_marker=True``（QvQChat 的 [表情:...] 标记投递）时改回
+        ``{"ok": bool, "message": str}``：核心据此判断是否真的发出去，失败可告警/降级。
+        其它调用方（AI 工具、旧版核心）仍拿纯文本，接口保持兼容。
         """
+        def reply(ok: bool, text: str):
+            return {"ok": bool(ok), "message": str(text)} if media_marker else str(text)
+
         try:
             query = str(query or "").strip()
             platform = str(platform or "").strip()
             target_id = str(target_id or "").strip()
             target_type = str(target_type or "group").strip() or "group"
             if not query:
-                return texts.t("send_need_query")
+                return reply(False, texts.t("send_need_query"))
             if not platform or not target_id:
-                return texts.t("send_need_target")
+                return reply(False, texts.t("send_need_target"))
 
             lib = self._library()
             hits = lib.search(query, top_n=1)
             if not hits:
                 hints = "、".join(lib.tag_cloud(6))
                 if not hints:
-                    return texts.t("library_empty")
-                return texts.t("send_no_match", query=query, tags=hints)
+                    return reply(False, texts.t("library_empty"))
+                return reply(False, texts.t("send_no_match", query=query, tags=hints))
             best = hits[0]
 
 # 发送前确保有可用的本地文件：URL-only 条目按需下载（适配器的 Image/Voice
 # 只接受本地文件或 base64，直接把 http URL 传进去会被当成文件路径打开而失败）
             ref = await self._ensure_local(best)
             if not ref:
-                return texts.t("send_failed", error="sticker has neither path nor url")
+                return reply(False, texts.t("send_failed", error="sticker has neither path nor url"))
 
             adapter = None
             try:
@@ -73,20 +81,20 @@ class ServiceMixin:
             except Exception:
                 adapter = None
             if adapter is None:
-                return texts.t("adapter_not_found", platform=platform)
+                return reply(False, texts.t("adapter_not_found", platform=platform))
 
             method = str(self._setting("send_method", "Image") or "Image")
             chain = adapter.Send.To(target_type, target_id)
             send_call = getattr(chain, method, None)
             if not callable(send_call):
-                return texts.t("send_failed",
-                               error=f"SendDSL method {method} not supported on {platform}")
+                return reply(False, texts.t("send_failed",
+                                            error=f"SendDSL method {method} not supported on {platform}"))
             result = await send_call(ref)
 # 平台返回 failed 不能当成功（此前会标记已用并回「已发送」，实际什么都没发出去）
             if isinstance(result, dict) and str(result.get("status") or "") == "failed":
                 error = str(result.get("message") or result.get("wording") or result)[:200]
                 self.logger.warning(f"send_sticker failed on {platform}/{target_type}/{target_id}: {error}")
-                return texts.t("send_failed", error=error)
+                return reply(False, texts.t("send_failed", error=error))
             lib.mark_used(str(best.get("id")))
             lib.evict_to_limit()
 
@@ -98,9 +106,9 @@ class ServiceMixin:
                 tail = ""
             if tail and tail != body:
                 body = f"{body}\n{tail[:200]}"
-            return body
+            return reply(True, body)
         except Exception as e:
-            return texts.t("send_failed", error=e)
+            return reply(False, texts.t("send_failed", error=e))
 
     async def _ensure_local(self, entry: dict) -> str:
         """发送引用：本地文件优先；URL-only 条目按需下载落盘并回写 path。
